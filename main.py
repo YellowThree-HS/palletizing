@@ -1,6 +1,5 @@
 import numpy as np
 import cv2
-import time
 from lib.OrbbecCamera import OrbbecCamera
 from lib.robot_controller import URRobot
 from lib.yolo_and_sam import YoloAndSam
@@ -8,7 +7,6 @@ from lib.box_pose import get_pose, get_box_length_width, pixel_in_camera, extrac
 from lib.container_packer import pack_one_box
 from scipy.spatial.transform import Rotation as R
 import open3d as o3d
-import time
 import tqdm
 import json
 
@@ -75,6 +73,7 @@ def main():
         T_cam2end = np.loadtxt("config/T_camera2end.txt")
         T_tag2base = np.loadtxt("config/T_tag2base.txt")
         key_poses = json.load(open("config/key_poses.json"))
+        container_params = json.load(open("config/container_params.json"))
     except Exception as e:
         print(f"初始化失败: {e}")
         return False
@@ -107,7 +106,7 @@ def main():
         print(f"{key}: {description}")
     print(">>>>>> 系统初始化完成 >>>>>")
     
-    last_yolo_sam_info = {"cls_name": None, "conf": None, "bbox": None, "box_mask": None, "box_length": None, "box_width": None, "box_height": None}
+    last_yolo_sam_info = {"cls_name": None, "conf": None, "bbox": None, "box_mask": None, "box_length": 0.137, "box_width": 0.134, "box_height": 0.055}
     last_drop_target_T = None
     while True:
         try:
@@ -159,11 +158,10 @@ def main():
             box_length = last_yolo_sam_info["box_length"]
             box_width = last_yolo_sam_info["box_width"]
             box_height = last_yolo_sam_info["box_height"]
-            breakpoint()
-            result = pack_one_box(box_length,box_width,box_height, reset=False, container=(90,50,50), html_path="outputs/layout_interactive.html")
+            result = pack_one_box(box_length,box_width,box_height, reset=False, container=(container_params["length"]*100,container_params["width"]*100,container_params["height"]*100), html_path="outputs/layout_interactive.html")
             T_tar2tag = np.eye(4)
-            T_tar2tag[0, 3] = 0.9/2 - 0.5*box_length - result["pos"][0]
-            T_tar2tag[1, 3] = 0.7/2 - 0.5*box_width - result["pos"][1]
+            T_tar2tag[0, 3] = container_params["length"]/2 - 0.5*box_length - result["pos"][0]
+            T_tar2tag[1, 3] = container_params["width"]/2 - 0.5*box_width - result["pos"][1]
             T_tar2tag[2, 3] = box_height
             target_T = T_tag2base @ T_tar2tag  # 纸箱相对于机械臂基座的位姿
             print(f"纸箱位姿: {target_T}")
@@ -193,7 +191,6 @@ def main():
             try:
                 print("正在发送移动命令...")
                 ur_robot.moveto_matrix(target_T, v=0.1, a=0.1)
-                time.sleep(2)
                 new_T = ur_robot.get_pose_matrix()
                 print(f"移动后机械臂位姿:\n{new_T}")
             except Exception as e:
@@ -210,15 +207,19 @@ def main():
                 x, y, z = pose["xyz"]
                 roll, pitch, yaw = pose["rxyz"]
                 ur_robot.moveto_axis([x, y, z, roll, pitch, yaw])
-                time.sleep(2)
 
         elif key&0xFF == ord("4"):  # 4键关闭吸盘
             pass
 
         elif key&0xFF == ord("5"):  # 5键运动到最近计算的纸箱位姿
             if last_drop_target_T is not None:
-                ur_robot.moveto_matrix(last_drop_target_T, v=0.1, a=0.1)
-                time.sleep(2)
+                cur_end_T = ur_robot.get_pose_matrix()
+                target_T = cur_end_T
+                target_T[:3, 3] = last_drop_target_T[:3, 3]
+                target_T[2, 3] += 0.4
+                print(f"当前end位姿: {cur_end_T}")
+                print(f"最终目标位姿: {target_T}")
+                ur_robot.moveto_matrix(target_T, v=0.1, a=0.1)
 
                 
 if __name__ == "__main__":
