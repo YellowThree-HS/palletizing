@@ -5,6 +5,7 @@ from lib.OrbbecCamera import OrbbecCamera
 from lib.robot_controller import URRobot
 from lib.yolo_and_sam import YoloAndSam
 from lib.box_pose import get_pose, get_box_length_width, pixel_in_camera, extract_dual_peaks_height
+from lib.container_packer import pack_one_box
 from scipy.spatial.transform import Rotation as R
 import open3d as o3d
 import time
@@ -72,6 +73,7 @@ def main():
         camera = OrbbecCamera(device_index=0)
         ur_robot = URRobot(ip="192.168.1.100")
         T_cam2end = np.loadtxt("config/T_camera2end.txt")
+        T_tag2base = np.loadtxt("config/T_tag2base.txt")
         key_poses = json.load(open("config/key_poses.json"))
     except Exception as e:
         print(f"初始化失败: {e}")
@@ -93,6 +95,7 @@ def main():
     print(">>>>>> 系统初始化完成 >>>>>")
     control_panel = {
         " ": "按空格键检测纸箱",
+        "0": "按0键计算纸箱相对于机械臂基座的位姿",
         "1": "按1键运动到最近检测到的纸箱",
         "2": "按2键开启吸盘",
         "3": "按3键运动到预备摆放位置",
@@ -104,7 +107,8 @@ def main():
         print(f"{key}: {description}")
     print(">>>>>> 系统初始化完成 >>>>>")
     
-    last_yolo_sam_info = {"cls_name": None, "conf": None, "bbox": None, "box_mask": None}
+    last_yolo_sam_info = {"cls_name": None, "conf": None, "bbox": None, "box_mask": None, "box_length": None, "box_width": None, "box_height": None}
+    last_drop_target_T = None
     while True:
         try:
             color_image, depth_image = camera.get_frame()
@@ -145,8 +149,25 @@ def main():
             last_yolo_sam_info["box_mask"] = box_mask
             bbox_mask = np.zeros_like(box_mask)
             bbox_mask[last_yolo_sam_info["bbox"][1]:last_yolo_sam_info["bbox"][3], last_yolo_sam_info["bbox"][0]:last_yolo_sam_info["bbox"][2]] = 1
-            box_length, box_width, box_height = get_box_size(color_image, depth_image, box_mask, bbox_mask, intr_matrix, display=True)
+            box_length, box_width, box_height = get_box_size(color_image, depth_image, box_mask, bbox_mask, intr_matrix, display=False)
             print(f"纸箱尺寸: {box_length:.3f}m, {box_width:.3f}m, {box_height:.3f}m")
+            last_yolo_sam_info["box_length"] = box_length
+            last_yolo_sam_info["box_width"] = box_width
+            last_yolo_sam_info["box_height"] = box_height
+
+        elif key&0xFF == ord("0"):  # 0键计算纸箱相对于机械臂基座的位姿
+            box_length = last_yolo_sam_info["box_length"]
+            box_width = last_yolo_sam_info["box_width"]
+            box_height = last_yolo_sam_info["box_height"]
+            breakpoint()
+            result = pack_one_box(box_length,box_width,box_height, reset=False, container=(90,50,50), html_path="outputs/layout_interactive.html")
+            T_tar2tag = np.eye(4)
+            T_tar2tag[0, 3] = 0.9/2 - 0.5*box_length - result["pos"][0]
+            T_tar2tag[1, 3] = 0.7/2 - 0.5*box_width - result["pos"][1]
+            T_tar2tag[2, 3] = box_height
+            target_T = T_tag2base @ T_tar2tag  # 纸箱相对于机械臂基座的位姿
+            print(f"纸箱位姿: {target_T}")
+            last_drop_target_T = target_T
 
         elif key&0xFF == ord("1"):  # 1键运动到最近检测到的纸箱
             current_pose = ur_robot.get_pose_matrix()
@@ -193,6 +214,12 @@ def main():
 
         elif key&0xFF == ord("4"):  # 4键关闭吸盘
             pass
+
+        elif key&0xFF == ord("5"):  # 5键运动到最近计算的纸箱位姿
+            if last_drop_target_T is not None:
+                ur_robot.moveto_matrix(last_drop_target_T, v=0.1, a=0.1)
+                time.sleep(2)
+
                 
 if __name__ == "__main__":
     main()
