@@ -56,13 +56,13 @@ class URRobot(object):
 
 
     # 笛卡尔空间运动到指定位姿，输入：齐次矩阵
-    def moveto_matrix(self, pose, v=0.05, a=0.1, asynchronous=False):
+    def moveto_matrix(self, pose, v=0.6, a=0.3, asynchronous=False):
         pose = self.tcp_to_pv(pose)
         self.rtde_control.moveL(pose, speed=v, acceleration=a, asynchronous=asynchronous)
 
 
     # 笛卡尔空间运动到指定位姿，输入：轴角
-    def moveto_axis(self, pose, v=0.05, a=0.1, asynchronous=False):
+    def moveto_axis(self, pose, v=0.6, a=0.3, asynchronous=False):
         self.rtde_control.moveL(pose, speed=v, acceleration=a, asynchronous=asynchronous)
 
 

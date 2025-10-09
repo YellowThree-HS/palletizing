@@ -9,6 +9,8 @@ from scipy.spatial.transform import Rotation as R
 import open3d as o3d
 import tqdm
 import json
+import time
+import rtde_io
 
 def get_box_size(color_image, depth_image, box_mask, bbox_mask, intr_matrix, display=False):
     # 生成box_mask和bbox_mask的点云，convert_from_uvd
@@ -70,6 +72,7 @@ def main():
         yolo_sam.initialize_models()
         camera = OrbbecCamera(device_index=0)
         ur_robot = URRobot(ip="192.168.1.100")
+        ur_robot_io = rtde_io.RTDEIOInterface("192.168.1.100")
         T_cam2end = np.loadtxt("config/T_camera2end.txt")
         T_tag2base = np.loadtxt("config/T_tag2base.txt")
         key_poses = json.load(open("config/key_poses.json"))
@@ -91,28 +94,32 @@ def main():
         print(f"移动到start位姿失败: {e}")
         return False
 
-    print(">>>>>> 系统初始化完成 >>>>>")
-    control_panel = {
-        " ": "按空格键检测纸箱",
-        "0": "按0键计算纸箱相对于机械臂基座的位姿",
-        "1": "按1键运动到最近检测到的纸箱",
-        "2": "按2键开启吸盘",
-        "3": "按3键运动到预备摆放位置",
-        "4": "按4键关闭吸盘",
-        "q": "按q键退出",
-    }
-    print("操作面板如下: ")
-    for key, description in control_panel.items():
-        print(f"{key}: {description}")
-    print(">>>>>> 系统初始化完成 >>>>>")
+    print(">>>>>> 系统初始化完成，开始自动循环执行 >>>>>")
     
     last_yolo_sam_info = {"cls_name": None, "conf": None, "bbox": None, "box_mask": None, "box_length": 0.137, "box_width": 0.134, "box_height": 0.055}
     last_drop_target_T = None
+    cycle_count = 0
+
+    try:
+        start_x, start_y, start_z = key_poses["start_pose"]["xyz"]
+        start_roll, start_pitch, start_yaw = key_poses["start_pose"]["rxyz"]
+        ur_robot.moveto_axis([start_x, start_y, start_z, start_roll, start_pitch, start_yaw])
+    except Exception as e:
+        print(f"移动到start位姿失败: {e}")
+        return False
+    
     while True:
+
+        # print(f"\n========== 开始第 {cycle_count} 次循环 ==========")
+
+        # 默认打卡吸盘
+        ur_robot_io.setStandardDigitalOut(0, False)
+        time.sleep(0.01)
         try:
             color_image, depth_image = camera.get_frame()
         except Exception as e:
             print(f"获取图像失败: {e}")
+            time.sleep(1)
             continue
         
         # 显示图像
@@ -124,24 +131,32 @@ def main():
         if last_yolo_sam_info["bbox"] is not None:
             cv2.rectangle(display_image, (last_yolo_sam_info["bbox"][0], last_yolo_sam_info["bbox"][1]), (last_yolo_sam_info["bbox"][2], last_yolo_sam_info["bbox"][3]), (0, 255, 0), 2)
         cv2.imshow("display_image", display_image)
-        
-        # 控制面板
-        key = cv2.waitKey(1) & 0xFF
-        
-        if key&0xFF == ord("q"):  # q键退出
-            print("程序退出")
-            break
+        cv2.waitKey(1)
 
-        elif key&0xFF == ord(" "):  # 空格键检测                
+        
+        try:
+            start_x, start_y, start_z = key_poses["start_pose"]["xyz"]
+            start_roll, start_pitch, start_yaw = key_poses["start_pose"]["rxyz"]
+            ur_robot.moveto_axis([start_x, start_y, start_z, start_roll, start_pitch, start_yaw])
+        except Exception as e:
+            print(f"移动到start位姿失败: {e}")
+            return False
+        # breakpoint()
+        # 自动执行工作流程
+        try:
+            # 步骤1: 检测纸箱
+            print("步骤1: 检测纸箱...")
             success, box_mask, detection_info = yolo_sam.process_rgbd_image(
                 color_image, 
                 depth_image, 
-                target_classes= ['box', 'carton', 'package', 'cardboard box', 'container', 'book'],  # 检测box, carton, package, cardboard box, container
-                confidence_threshold=0.2  # 降低阈值以检测更多物体
+                target_classes= ['box', 'carton', 'package', 'cardboard box', 'container', 'book'],
+                confidence_threshold=0.2
             )
             if not success or box_mask is None:
-                print("未检测到任何物体，请调整相机角度或确保物体在视野中")
+                print("未检测到任何物体，等待3秒后重试...")
+                time.sleep(3)
                 continue
+            
             last_yolo_sam_info["cls_name"] = detection_info["class_name"]
             last_yolo_sam_info["conf"] = detection_info["confidence"]
             last_yolo_sam_info["bbox"] = detection_info["bbox"]
@@ -153,36 +168,35 @@ def main():
             last_yolo_sam_info["box_length"] = box_length
             last_yolo_sam_info["box_width"] = box_width
             last_yolo_sam_info["box_height"] = box_height
-
-        elif key&0xFF == ord("0"):  # 0键计算纸箱相对于机械臂基座的位姿
+            
+            # 步骤2: 计算纸箱相对于机械臂基座的位姿
+            print("步骤2: 计算纸箱位姿...")
             box_length = last_yolo_sam_info["box_length"]
             box_width = last_yolo_sam_info["box_width"]
             box_height = last_yolo_sam_info["box_height"]
             result = pack_one_box(box_length,box_width,box_height, reset=False, container=(container_params["length"]*100,container_params["width"]*100,container_params["height"]*100), html_path="outputs/layout_interactive.html")
             T_tar2tag = np.eye(4)
-            T_tar2tag[0, 3] = container_params["length"]/2 - 0.5*box_length - result["pos"][0]
+            T_tar2tag[0, 3] = container_params["length"]/2 - 0.5*box_length - result["pos"][0] - 0.10 * cycle_count
             T_tar2tag[1, 3] = container_params["width"]/2 - 0.5*box_width - result["pos"][1]
             T_tar2tag[2, 3] = box_height
             target_T = T_tag2base @ T_tar2tag  # 纸箱相对于机械臂基座的位姿
             print(f"纸箱位姿: {target_T}")
             last_drop_target_T = target_T
-
-        elif key&0xFF == ord("1"):  # 1键运动到最近检测到的纸箱
+            
+            # 步骤3: 运动到检测到的纸箱
+            print("步骤3: 运动到纸箱...")
             current_pose = ur_robot.get_pose_matrix()
             T_cam2base = current_pose @ T_cam2end
             # 计算纸箱在机器人基坐标系中的位姿
             box_T, _ = get_pose(color_image, depth_image, last_yolo_sam_info["box_mask"], T_cam2base, intr_matrix)
             print(f"纸箱位姿: {box_T}")
             if box_T is None:
-                print("位姿计算失败，请尝试：")
-                print("1. 调整相机角度，确保纸箱表面清晰可见")
-                print("2. 检查纸箱表面是否有足够的纹理特征")
-                print("3. 确保纸箱距离相机适中(0.3-1.5米)")
-                print("4. 避免强光反射或阴影")
+                print("位姿计算失败，等待3秒后重试...")
+                time.sleep(3)
                 continue
             target_T = np.eye(4)
             target_position = box_T[:3, 3]
-            target_position[2] += 0.10  # move up 10cm
+            target_position[2] += 0.08  # move up 10cm
             target_rotation_rxyz = [0.0, 3.1415, 0.0]  # keep bump parallel to the ground
             target_rotation_R = R.from_euler('xyz', target_rotation_rxyz, degrees=False).as_matrix()
             target_T[:3, :3] = target_rotation_R
@@ -190,36 +204,66 @@ def main():
             print(f"目标位姿: {target_T}")                
             try:
                 print("正在发送移动命令...")
-                ur_robot.moveto_matrix(target_T, v=0.1, a=0.1)
+                ur_robot.moveto_matrix(target_T)
                 new_T = ur_robot.get_pose_matrix()
                 print(f"移动后机械臂位姿:\n{new_T}")
             except Exception as e:
                 print(f"移动过程中出错: {e}")
+                time.sleep(2)
                 continue
+            
+            # 步骤4: 开启吸盘
+            print("步骤4: 开启吸盘...")
+            # 这里可以添加吸盘控制代码
+            time.sleep(1)
+            
+            # 步骤5: 运动到预备摆放位置
+            print("步骤5: 运动到预备摆放位置...")
+            poses_seq = [key_poses["start_pose"], key_poses["grasp_to_drop_1"], key_poses["grasp_to_drop_2"], key_poses["end_pose"]]
+            for pose in tqdm.tqdm(poses_seq):
+                print(f"正在移动到{pose}...")
+                x, y, z = pose["xyz"]
+                roll, pitch, yaw = pose["rxyz"]
+                ur_robot.moveto_axis([x, y, z, roll, pitch, yaw])
+            
 
-        elif key&0xFF == ord("2"):  # 2键开启吸盘
-            pass
+            time.sleep(1)
+            
+            # 步骤7: 运动到最终摆放位置
+            if last_drop_target_T is not None:
+                cycle_count += 1
+                print("步骤7: 运动到最终摆放位置...")
+                cur_end_T = ur_robot.get_pose_matrix()
+                target_T = cur_end_T
+                target_T[:3, 3] = last_drop_target_T[:3, 3]
+                target_T[2, 3] += 0.3
 
-        elif key&0xFF == ord("3"):  # 3键运动到预备摆放位置
-            poses_seq = [key_poses["start_pose"], key_poses["grasp_to_drop_1"], key_poses["grasp_to_drop_2"], key_poses["end_pose"]]  # {"xyz": [x, y, z], "rxyz": [roll, pitch, yaw]}
+
+                
+                print(f"当前end位姿: {cur_end_T}")
+                print(f"最终目标位姿: {target_T}")
+                ur_robot.moveto_matrix(target_T)
+                # 步骤6: 关闭吸盘
+                print("步骤6: 关闭吸盘...")
+                ur_robot_io.setStandardDigitalOut(0, True)
+            
+
+            # 步骤8: 回到初始位置
+            print("步骤8: 回到初始位置...")
+            poses_seq = [key_poses["end_pose"], key_poses["grasp_to_drop_2"],  key_poses["grasp_to_drop_1"], key_poses["start_pose"]]
             for pose in tqdm.tqdm(poses_seq):
                 print(f"正在移动到{pose}...")
                 x, y, z = pose["xyz"]
                 roll, pitch, yaw = pose["rxyz"]
                 ur_robot.moveto_axis([x, y, z, roll, pitch, yaw])
 
-        elif key&0xFF == ord("4"):  # 4键关闭吸盘
-            pass
-
-        elif key&0xFF == ord("5"):  # 5键运动到最近计算的纸箱位姿
-            if last_drop_target_T is not None:
-                cur_end_T = ur_robot.get_pose_matrix()
-                target_T = cur_end_T
-                target_T[:3, 3] = last_drop_target_T[:3, 3]
-                target_T[2, 3] += 0.4
-                print(f"当前end位姿: {cur_end_T}")
-                print(f"最终目标位姿: {target_T}")
-                ur_robot.moveto_matrix(target_T, v=0.1, a=0.1)
+            print(f"========== 第 {cycle_count} 次循环完成 ==========")
+            time.sleep(2)  # 循环间隔
+            
+        except Exception as e:
+            print(f"执行过程中出错: {e}")
+            time.sleep(3)
+            continue
 
                 
 if __name__ == "__main__":

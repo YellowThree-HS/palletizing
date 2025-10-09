@@ -330,7 +330,7 @@ def get_pose(color_data, depth_data, box_mask, T_cam2base, intr_matrix):
     
     # 6. 可视化结果（可选）
     # 在原始图像上绘制检测结果和位姿信息
-    result_show(color_data, depth_data, T_cam2base, intr_matrix, [pos_euler])
+    # result_show(color_data, depth_data, T_cam2base, intr_matrix, [pos_euler])
     
     return T, pos_euler
 
